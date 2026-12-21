@@ -12,6 +12,9 @@ on:
       timeout_min:
         description: Hard job timeout in minutes
         default: "20"
+      anonymous:
+        description: Run without restoring any auth
+        default: "false"
   push:
     branches: [main]
     paths: [".github/workflows/quota-mesh.yml"]
@@ -26,7 +29,7 @@ jobs:
     env:
       OPENCODE_TASK: "${{ inputs.task || 'Reply with exactly: ok' }}"
       OPENCODE_MODEL: ${{ inputs.model || 'opencode/muse-ember-1.1-free' }}
-      OPENCODE_AUTH: ${{ secrets.OPENCODE_AUTH }}
+      OPENCODE_AUTH: ${{ inputs.anonymous == 'true' && '' || secrets.OPENCODE_AUTH }}
       NO_COLOR: "1"
     steps:
       - name: Egress identity
