@@ -1,0 +1,70 @@
+name: quota-mesh
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Prompt to send to opencode
+        required: true
+      model:
+        description: Model as provider/model
+        default: opencode/muse-ember-1.1-free
+      timeout_min:
+        description: Hard job timeout in minutes
+        default: "20"
+  push:
+    branches: [main]
+    paths: [".github/workflows/quota-mesh.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(inputs.timeout_min || '20') }}
+    env:
+      OPENCODE_TASK: ${{ inputs.task || 'Reply with exactly: ok' }}
+      OPENCODE_MODEL: ${{ inputs.model || 'opencode/muse-ember-1.1-free' }}
+      OPENCODE_AUTH: ${{ secrets.OPENCODE_AUTH }}
+      NO_COLOR: "1"
+    steps:
+      - name: Egress identity
+        run: |
+          echo "--- direct trace ---"
+          curl -q -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|loc|warp)=' || true
+
+      - name: Install opencode
+        run: |
+          curl -fsSL https://opencode.ai/install | bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Restore auth (only when the secret exists)
+        run: |
+          mkdir -p "$HOME/.local/share/opencode"
+          if [ -n "$OPENCODE_AUTH" ]; then
+            printf '%s' "$OPENCODE_AUTH" > "$HOME/.local/share/opencode/auth.json"
+            echo "auth restored from secret"
+          else
+            echo "no auth secret - running anonymous"
+          fi
+
+      - name: Run opencode
+        id: run
+        continue-on-error: true
+        run: |
+          set +e
+          opencode run --standalone --archived --model "$OPENCODE_MODEL" "$OPENCODE_TASK" > run.txt 2>&1
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          cat run.txt
+          exit $rc
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quota-mesh-result
+          path: run.txt
+          retention-days: 3
