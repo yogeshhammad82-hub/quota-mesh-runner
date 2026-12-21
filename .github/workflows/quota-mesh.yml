@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: ${{ fromJSON(inputs.timeout_min || '20') }}
     env:
-      OPENCODE_TASK: ${{ inputs.task || 'Reply with exactly: ok' }}
+      OPENCODE_TASK: "${{ inputs.task || 'Reply with exactly: ok' }}"
       OPENCODE_MODEL: ${{ inputs.model || 'opencode/muse-ember-1.1-free' }}
       OPENCODE_AUTH: ${{ secrets.OPENCODE_AUTH }}
       NO_COLOR: "1"
