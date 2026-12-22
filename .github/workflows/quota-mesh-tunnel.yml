@@ -67,35 +67,25 @@ jobs:
           sleep 6
           echo "local proxy: $(curl -s -m 5 http://127.0.0.1:8080/__ping)"
 
-          # A lane is published for every provider that hands out a URL. The
-          # machine that uses the lane checks which of them really carries
-          # traffic and keeps one per runner: the allowance cell belongs to
-          # the runner address, not to the tunnel.
-          publish() {
-            url="$1"
-            mode="$2"
-            RUNID=${{ github.run_id }}
-            NOW=$(date +%s000)
-            printf '{"url":"%s","ip":"%s","run":%s,"used":0,"cell":40,"at":%s,"mode":"%s"}\n' "$url" "$IP" "$RUNID" "$NOW" "$mode" > "lane-$mode.json"
-            LANE_B64=$(base64 -w0 "lane-$mode.json")
-            API="https://api.github.com/repos/$GITHUB_REPOSITORY/contents/lanes/$IP.$mode.json"
-            SHA=$(curl -sS --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "$API" | grep -o '"sha": *"[0-9a-f]*"' | head -n 1 | cut -d'"' -f4)
-            if [ -n "$SHA" ]; then
-              BODY="{\"message\":\"lane $IP $mode\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\",\"sha\":\"$SHA\"}"
-            else
-              BODY="{\"message\":\"lane $IP $mode\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\"}"
-            fi
-            OUT=$(curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "$BODY" "$API")
-            echo "publish $mode -> $(echo "$OUT" | head -c 300)"
-            if ! echo "$OUT" | grep -q 'html_url'; then
-              echo "PUBLISH FAILED for $mode"
-              return 1
-            fi
-          }
-
           # Every provider writes the URL it got into its own log file. The
           # pattern has to allow dots: Cloudflare hands out names like
           # xxx.z1.trycloudflare.com and serveo ends on .serveousercontent.com.
+          #
+          # The runner cannot tell which of its tunnels the machine that uses
+          # the lane can reach, so every URL it got is published together and
+          # the machine picks the one that answers. One file per runner keeps
+          # the list short.
+          CANDIDATES=''
+          add() {
+            url="$1"
+            mode="$2"
+            if [ -z "$CANDIDATES" ]; then
+              CANDIDATES="{\"url\":\"$url\",\"mode\":\"$mode\"}"
+            else
+              CANDIDATES="$CANDIDATES,{\"url\":\"$url\",\"mode\":\"$mode\"}"
+            fi
+          }
+
           attempt() {
             mode="$1"
             regex="$2"
@@ -113,7 +103,7 @@ jobs:
               return 1
             fi
             echo "provider $mode -> $url"
-            publish "$url" "$mode"
+            add "$url" "$mode"
             return 0
           }
 
@@ -123,14 +113,28 @@ jobs:
           attempt localhost-run 'https://[a-z0-9.-]+\.app\.lhr\.life' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -R 80:localhost:8080 nokey@localhost.run
           attempt pinggy 'https://[a-z0-9.-]+\.(run\.pinggy-free\.link|free\.pinggy\.net)' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 443 -R0:localhost:8080 a.pinggy.io
 
-          echo "--- tunnel check from the runner ---"
-          for f in prov-*.log; do
-            u=$(grep -ohE 'https://[a-z0-9.-]+\.(trycloudflare\.com|serveousercontent\.com|app\.lhr\.life|run\.pinggy-free\.link|free\.pinggy\.net)' "$f" | head -n 1)
-            if [ -n "$u" ]; then
-              code=$(curl -sS -m 12 -o /tmp/pong.txt -w '%{http_code} %{remote_ip}' "$u/__ping" 2>&1)
-              echo "$f -> $code body=$(head -c 60 /tmp/pong.txt 2>/dev/null | tr -d '\n')"
-            fi
-          done
+          RUNID=${{ github.run_id }}
+          NOW=$(date +%s000)
+          printf '{"ip":"%s","at":%s,"run":%s,"urls":[%s]}\n' "$IP" "$NOW" "$RUNID" "$CANDIDATES" > lane.json
+          cat lane.json
+
+          # Publish the lane through the Contents API: a git push from a
+          # shallow clone is not a fast-forward and gets rejected, so the
+          # file is written with the API instead.
+          LANE_B64=$(base64 -w0 lane.json)
+          API="https://api.github.com/repos/$GITHUB_REPOSITORY/contents/lanes/$IP.json"
+          SHA=$(curl -sS --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "$API" | grep -o '"sha": *"[0-9a-f]*"' | head -n 1 | cut -d'"' -f4)
+          if [ -n "$SHA" ]; then
+            BODY="{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\",\"sha\":\"$SHA\"}"
+          else
+            BODY="{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\"}"
+          fi
+          OUT=$(curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "$BODY" "$API")
+          echo "publish -> $(echo "$OUT" | head -c 300)"
+          if ! echo "$OUT" | grep -q 'html_url'; then
+            echo 'PUBLISH FAILED'
+            exit 1
+          fi
 
           echo "--- holding the tunnels for $HOLD seconds ---"
           sleep "$HOLD"
@@ -141,7 +145,7 @@ jobs:
         with:
           name: tunnel-url
           path: |
-            lane-*.json
+            lane.json
             prov-*.log
             proxy.log
             trace.txt
