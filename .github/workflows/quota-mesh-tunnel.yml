@@ -2,6 +2,10 @@ name: quota-mesh-tunnel
 
 on:
   workflow_dispatch:
+    inputs:
+      hold:
+        description: Seconds to keep the tunnel open
+        default: '1500'
 
 permissions:
   contents: read
@@ -9,22 +13,19 @@ permissions:
 jobs:
   tunnel:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
+    env:
+      HOLD: ${{ inputs.hold || '1500' }}
     steps:
-      - name: Install bun
+      - name: Tunnel
         run: |
-          curl -fsSL https://bun.sh/install | bash
-          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
-      - name: Install cloudflared
-        run: |
+          set +e
+          curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1
+          export PATH="$HOME/.bun/bin:$PATH"
           curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
           chmod +x cloudflared
-          echo "$PWD" >> "$GITHUB_PATH"
-      - name: Egress identity
-        run: |
-          curl -q -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|loc)='
-      - name: Start bun reverse proxy
-        run: |
+          curl -q -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace > trace.txt
+          grep -E '^(ip|loc)=' trace.txt || true
           cat > proxy.ts <<'EOF'
           const UPSTREAM = 'https://opencode.ai'
           Bun.serve({
@@ -35,6 +36,8 @@ jobs:
               headers.delete('host')
               headers.delete('content-length')
               headers.delete('accept-encoding')
+              headers.delete('authorization')
+              headers.delete('x-opencode-org-id')
               const method = req.method
               const body = method === 'GET' || method === 'HEAD' ? undefined : await req.arrayBuffer()
               try {
@@ -51,29 +54,30 @@ jobs:
             },
           })
           EOF
-          nohup bun proxy.ts > proxy.log 2>&1 &
-          sleep 8
-          cat proxy.log
-          curl -sS --max-time 10 -o /dev/null -w 'local proxy status=%{http_code}\n' http://127.0.0.1:8080/ || true
-      - name: Start cloudflared quick tunnel
-        run: |
-          nohup ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > tunnel.log 2>&1 &
-          for i in $(seq 1 30); do
-            if grep -q 'trycloudflare.com' tunnel.log; then break; fi
+          bun proxy.ts > proxy.log 2>&1 &
+          sleep 6
+          ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > tunnel.log 2>&1 &
+          URL=''
+          for i in $(seq 1 40); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -n 1)
+            if [ -n "$URL" ]; then break; fi
             sleep 3
           done
-          cat tunnel.log
-          URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log | head -n 1)
-          echo "TUNNEL_URL=$URL"
-          echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
-          echo "$URL" > tunnel-url.txt
+          echo "URL=$URL"
+          cat tunnel.log | tail -n 20
+          printf '%s' "$URL" > tunnel-url.txt
+          grep -E '^ip=' trace.txt > tunnel-ip.txt
+          cat tunnel-ip.txt
+          echo "--- holding the tunnel for $HOLD seconds ---"
+          sleep "$HOLD"
+
       - name: Upload tunnel url
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: tunnel-url
-          path: tunnel-url.txt
+          path: |
+            tunnel-url.txt
+            tunnel-ip.txt
+            tunnel.log
           retention-days: 1
-      - name: Hold the tunnel open
-        run: |
-          sleep 1100
