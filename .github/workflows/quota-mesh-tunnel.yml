@@ -64,77 +64,66 @@ jobs:
           sleep 6
           echo "local proxy: $(curl -s -m 5 http://127.0.0.1:8080/__ping)"
 
-          # The hostname Cloudflare hands out can carry an extra label
-          # (xxx.z1.trycloudflare.com), so the pattern has to allow dots.
-          URL=''
-          MODE=''
-          for proto in http2 quic; do
-            echo "--- trying cloudflared with --protocol $proto ---"
-            ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol $proto > "tunnel-$proto.log" 2>&1 &
-            for i in $(seq 1 30); do
-              URL=$(grep -ohE 'https://[a-z0-9.-]+\.trycloudflare\.com' "tunnel-$proto.log" | head -n 1)
-              if [ -n "$URL" ]; then MODE="cloudflared-$proto"; break; fi
+          # A lane is published for every provider that hands out a URL. The
+          # machine that uses the lane checks which of them really carries
+          # traffic and keeps one per runner: the allowance cell belongs to
+          # the runner address, not to the tunnel.
+          publish() {
+            url="$1"
+            mode="$2"
+            RUNID=${{ github.run_id }}
+            NOW=$(date +%s000)
+            printf '{"url":"%s","ip":"%s","run":%s,"used":0,"cell":40,"at":%s,"mode":"%s"}\n' "$url" "$IP" "$RUNID" "$NOW" "$mode" > "lane-$mode.json"
+            LANE_B64=$(base64 -w0 "lane-$mode.json")
+            API="https://api.github.com/repos/$GITHUB_REPOSITORY/contents/lanes/$IP.$mode.json"
+            SHA=$(curl -sS --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "$API" | grep -o '"sha": *"[0-9a-f]*"' | head -n 1 | cut -d'"' -f4)
+            if [ -n "$SHA" ]; then
+              curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "{\"message\":\"lane $IP $mode\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\",\"sha\":\"$SHA\"}" "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
+            else
+              curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "{\"message\":\"lane $IP $mode\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\"}" "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
+            fi
+          }
+
+          # Every provider writes the URL it got into its own log file. The
+          # pattern has to allow dots: Cloudflare hands out names like
+          # xxx.z1.trycloudflare.com and serveo ends on .serveousercontent.com.
+          attempt() {
+            mode="$1"
+            regex="$2"
+            shift 2
+            echo "--- provider $mode ---"
+            "$@" > "prov-$mode.log" 2>&1 &
+            url=""
+            for i in $(seq 1 25); do
+              url=$(grep -ohE "$regex" "prov-$mode.log" | head -n 1)
+              if [ -n "$url" ]; then break; fi
               sleep 2
             done
-            if [ -n "$URL" ]; then break; fi
-            pkill -f cloudflared 2>/dev/null
-            sleep 2
+            if [ -z "$url" ]; then
+              echo "provider $mode gave no url"
+              return 1
+            fi
+            echo "provider $mode -> $url"
+            publish "$url" "$mode"
+            return 0
+          }
+
+          attempt cloudflared-http2 'https://[a-z0-9.-]+\.trycloudflare\.com' ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol http2
+          attempt cloudflared-quic 'https://[a-z0-9.-]+\.trycloudflare\.com' ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol quic
+          attempt serveo 'https://[a-z0-9.-]+\.serveousercontent\.com' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ExitOnForwardFailure=yes -R 80:localhost:8080 serveo.net
+          attempt localhost-run 'https://[a-z0-9.-]+\.app\.lhr\.life' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -R 80:localhost:8080 nokey@localhost.run
+          attempt pinggy 'https://[a-z0-9.-]+\.(run\.pinggy-free\.link|free\.pinggy\.net)' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 443 -R0:localhost:8080 a.pinggy.io
+
+          echo "--- tunnel check from the runner ---"
+          for f in prov-*.log; do
+            u=$(grep -ohE 'https://[a-z0-9.-]+\.(trycloudflare\.com|serveousercontent\.com|app\.lhr\.life|run\.pinggy-free\.link|free\.pinggy\.net)' "$f" | head -n 1)
+            if [ -n "$u" ]; then
+              code=$(curl -sS -m 12 -o /tmp/pong.txt -w '%{http_code} %{remote_ip}' "$u/__ping" 2>&1)
+              echo "$f -> $code body=$(head -c 60 /tmp/pong.txt 2>/dev/null | tr -d '\n')"
+            fi
           done
-          echo "URL=$URL mode=$MODE"
-          tail -n 8 tunnel-http2.log 2>/dev/null
-          tail -n 8 tunnel-quic.log 2>/dev/null
-          if [ -z "$URL" ]; then
-            echo 'no tunnel url from cloudflared'
-            exit 1
-          fi
 
-          # A published URL is not a working tunnel: the edge needs a moment to
-          # route it, and a runner may not be able to reach its own tunnel
-          # hostname. So the check is a warning, not a failure: the publisher
-          # on the machine that uses the lane decides whether it works.
-          HOST=$(echo "$URL" | sed -e 's|https://||' -e 's|/.*$||')
-          echo "--- tunnel check ---"
-          getent hosts "$HOST" 2>&1 | head -n 4
-          OK=0
-          for i in $(seq 1 12); do
-            CODE=$(curl -sS -m 12 -o /tmp/pong.txt -w '%{http_code} %{remote_ip} %{time_total}' "$URL/__ping" 2>&1)
-            BODY=$(head -c 80 /tmp/pong.txt 2>/dev/null | tr -d '\n')
-            echo "check $i -> $CODE body=$BODY"
-            if [ "$BODY" = "pong" ]; then OK=1; break; fi
-            sleep 3
-          done
-          if [ "$OK" != "1" ]; then
-            CODE4=$(curl -4 -sS -m 12 -o /tmp/pong4.txt -w '%{http_code} %{remote_ip} %{time_total}' "$URL/__ping" 2>&1)
-            BODY4=$(head -c 80 /tmp/pong4.txt 2>/dev/null | tr -d '\n')
-            echo "ipv4 check -> $CODE4 body=$BODY4"
-            if [ "$BODY4" = "pong" ]; then OK=1; fi
-          fi
-          if [ "$OK" = "1" ]; then
-            echo "tunnel verified"
-          else
-            echo "the tunnel does not answer from the runner - the lane is published anyway"
-          fi
-
-          printf '%s' "$URL" > tunnel-url.txt
-          grep -E '^ip=' trace.txt > tunnel-ip.txt
-          cat tunnel-ip.txt
-          RUNID=${{ github.run_id }}
-          NOW=$(date +%s000)
-          printf '{"url":"%s","ip":"%s","run":%s,"used":0,"cell":40,"at":%s,"mode":"%s"}\n' "$URL" "$IP" "$RUNID" "$NOW" "$MODE" > lane.json
-          cat lane.json
-
-          # Publish the lane through the Contents API: a git push from a
-          # shallow clone is not a fast-forward and gets rejected, so the
-          # file is written with the API instead.
-          LANE_B64=$(base64 -w0 lane.json)
-          API="https://api.github.com/repos/$GITHUB_REPOSITORY/contents/lanes/$IP.json"
-          SHA=$(curl -sS --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "$API" | grep -o '"sha": *"[0-9a-f]*"' | head -n 1 | cut -d'"' -f4)
-          if [ -n "$SHA" ]; then
-            curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\",\"sha\":\"$SHA\"}" "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
-          else
-            curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\"}" "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
-          fi
-          echo "--- holding the tunnel for $HOLD seconds ---"
+          echo "--- holding the tunnels for $HOLD seconds ---"
           sleep "$HOLD"
 
       - name: Upload tunnel url
@@ -143,11 +132,8 @@ jobs:
         with:
           name: tunnel-url
           path: |
-            tunnel-url.txt
-            tunnel-ip.txt
-            lane.json
-            tunnel-http2.log
-            tunnel-quic.log
+            lane-*.json
+            prov-*.log
+            proxy.log
+            trace.txt
           retention-days: 1
-
-
