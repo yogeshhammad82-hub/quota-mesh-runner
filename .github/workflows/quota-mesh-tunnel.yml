@@ -8,7 +8,7 @@ on:
         default: '1500'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   tunnel:
@@ -25,7 +25,8 @@ jobs:
           curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
           chmod +x cloudflared
           curl -q -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace > trace.txt
-          grep -E '^(ip|loc)=' trace.txt || true
+          IP=$(grep -E '^ip=' trace.txt | cut -d= -f2)
+          echo "runner ip=$IP"
           cat > proxy.ts <<'EOF'
           const UPSTREAM = 'https://opencode.ai'
           Bun.serve({
@@ -64,10 +65,28 @@ jobs:
             sleep 3
           done
           echo "URL=$URL"
-          cat tunnel.log | tail -n 20
+          tail -n 20 tunnel.log
+          if [ -z "$URL" ]; then
+            echo 'no tunnel url - the runner cannot publish a lane'
+            exit 1
+          fi
           printf '%s' "$URL" > tunnel-url.txt
           grep -E '^ip=' trace.txt > tunnel-ip.txt
           cat tunnel-ip.txt
+          RUNID=${{ github.run_id }}
+          NOW=$(date +%s000)
+          printf '{"url":"%s","ip":"%s","run":%s,"used":0,"cell":40,"at":%s}\n' "$URL" "$IP" "$RUNID" "$NOW" > lane.json
+          cat lane.json
+          git config user.name 'quota-mesh'
+          git config user.email 'quota-mesh@local'
+          git fetch origin main --depth=1 2>/dev/null || true
+          git checkout -B main origin/main 2>/dev/null || git checkout -B main
+          git reset --hard origin/main 2>/dev/null || true
+          mkdir -p lanes
+          cp lane.json "lanes/$IP.json"
+          git add "lanes/$IP.json"
+          git commit -m "lane $IP" || true
+          git push origin main || true
           echo "--- holding the tunnel for $HOLD seconds ---"
           sleep "$HOLD"
 
