@@ -1,0 +1,149 @@
+name: quota-mesh-tunnel-diag
+
+on:
+  workflow_dispatch:
+    inputs:
+      hold:
+        description: Seconds to keep the tunnel open
+        default: '60'
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HOLD: ${{ inputs.hold || '60' }}
+    steps:
+      - name: Diagnostics
+        run: |
+          set +e
+          export DEBIAN_FRONTEND=noninteractive
+          curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1
+          export PATH="$HOME/.bun/bin:$PATH"
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
+          chmod +x cloudflared
+
+          echo "=== versions ==="
+          ./cloudflared --version 2>&1 | head -3
+          node --version 2>&1
+          ssh -V 2>&1 | head -1
+          curl -q -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace > trace.txt
+          echo "runner ip=$(grep -E '^ip=' trace.txt | cut -d= -f2)"
+
+          echo "=== endpoint probes ==="
+          for u in https://api.trycloudflare.com/tunnel https://trycloudflare.com https://api.cloudflare.com/client/v4/ips https://registry.npmjs.org/localtunnel https://loca.lt https://localhost.run; do
+            code=$(curl -s -m 20 -o /dev/null -w '%{http_code} %{time_total}' "$u" 2>&1)
+            echo "probe $u -> $code"
+          done
+
+          cat > proxy.ts <<'EOF'
+          const UPSTREAM = 'https://opencode.ai'
+          Bun.serve({
+            port: 8080,
+            async fetch(req) {
+              const url = new URL(req.url)
+              if (url.pathname === '/__ping') {
+                return new Response('pong')
+              }
+              const headers = new Headers(req.headers)
+              headers.delete('host')
+              headers.delete('content-length')
+              headers.delete('accept-encoding')
+              headers.delete('authorization')
+              headers.delete('x-opencode-org-id')
+              const method = req.method
+              const body = method === 'GET' || method === 'HEAD' ? undefined : await req.arrayBuffer()
+              try {
+                const res = await fetch(UPSTREAM + url.pathname + url.search, {
+                  method, headers, body,
+                } as any)
+                const out = new Headers(res.headers)
+                out.delete('content-length')
+                out.delete('content-encoding')
+                return new Response(res.body, { status: res.status, headers: out })
+              } catch (error) {
+                return new Response('proxy error: ' + String(error), { status: 502 })
+              }
+            },
+          })
+          EOF
+          bun proxy.ts > proxy.log 2>&1 &
+          sleep 6
+          echo "local proxy ping: $(curl -s -m 5 http://127.0.0.1:8080/__ping)"
+
+          report() {
+            name="$1"
+            url="$2"
+            echo "PROVIDER=$name URL=$url"
+            if [ -n "$url" ]; then
+              code=$(curl -s -m 25 -o /tmp/pong.txt -w '%{http_code}' -H 'bypass-tunnel-reminder: 1' "$url/__ping" 2>&1)
+              body=$(head -c 120 /tmp/pong.txt 2>/dev/null | tr -d '\n')
+              echo "VERIFY $name http=$code body=$body"
+            else
+              echo "VERIFY $name no-url"
+            fi
+          }
+
+          echo "=== provider cloudflared-http2 ==="
+          timeout 70 ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol http2 > prov-cloudflared-http2.log 2>&1
+          echo "exit=$?"
+          cat prov-cloudflared-http2.log
+          U1=$(grep -ohE 'https://[a-z0-9-]+\.trycloudflare\.com' prov-cloudflared-http2.log | head -n 1)
+          report cloudflared-http2 "$U1"
+
+          echo "=== provider cloudflared-quic ==="
+          timeout 70 ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol quic > prov-cloudflared-quic.log 2>&1
+          echo "exit=$?"
+          cat prov-cloudflared-quic.log
+          U2=$(grep -ohE 'https://[a-z0-9-]+\.trycloudflare\.com' prov-cloudflared-quic.log | head -n 1)
+          report cloudflared-quic "$U2"
+
+          echo "=== provider localtunnel ==="
+          timeout 45 npx --yes localtunnel --port 8080 --local-host 127.0.0.1 > prov-localtunnel.log 2>&1
+          echo "exit=$?"
+          cat prov-localtunnel.log
+          U3=$(grep -ohE 'https://[a-z0-9-]+\.loca\.lt' prov-localtunnel.log | head -n 1)
+          report localtunnel "$U3"
+
+          echo "=== provider localhost-run ==="
+          timeout 45 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ExitOnForwardFailure=yes -R 80:localhost:8080 nokey@localhost.run > prov-localhost-run.log 2>&1
+          echo "exit=$?"
+          cat prov-localhost-run.log
+          U4=$(grep -ohE 'https://[a-z0-9.-]+\.localhost\.run' prov-localhost-run.log | head -n 1)
+          report localhost-run "$U4"
+
+          echo "=== provider serveo ==="
+          timeout 45 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -R 80:localhost:8080 serveo.net > prov-serveo.log 2>&1
+          echo "exit=$?"
+          cat prov-serveo.log
+          U5=$(grep -ohE 'https://[a-z0-9.-]+\.serveo\.net' prov-serveo.log | head -n 1)
+          report serveo "$U5"
+
+          echo "=== provider pinggy ==="
+          timeout 45 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 443 -R0:localhost:8080 a.pinggy.io > prov-pinggy.log 2>&1
+          echo "exit=$?"
+          cat prov-pinggy.log
+          U6=$(grep -ohE 'https://[a-z0-9.-]+\.(a\.free\.)?pinggy\.(link|io)' prov-pinggy.log | head -n 1)
+          report pinggy "$U6"
+
+          echo "=== summary ==="
+          echo "cf-http2=$U1"
+          echo "cf-quic=$U2"
+          echo "loca-lt=$U3"
+          echo "localhost-run=$U4"
+          echo "serveo=$U5"
+          echo "pinggy=$U6"
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunnel-diag
+          path: |
+            prov-*.log
+            proxy.log
+            trace.txt
+          retention-days: 1
