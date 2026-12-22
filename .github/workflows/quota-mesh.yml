@@ -11,13 +11,13 @@ on:
         default: opencode/muse-ember-1.1-free
       timeout_min:
         description: Hard job timeout in minutes
-        default: "20"
+        default: '20'
       anonymous:
-        description: "true" (default) runs with NO credentials; "false" restores the auth secret
-        default: "true"
+        description: Run with no credentials at all when true; false restores the auth secret
+        default: 'true'
       count:
         description: How many sequential prompts to send (probes the size of one identity cell)
-        default: "1"
+        default: '1'
 
 permissions:
   contents: read
@@ -25,13 +25,13 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: ${ fromJSON(inputs.timeout_min || '20') }
+    timeout-minutes: "${{ fromJSON(inputs.timeout_min || '20') }}"
     env:
-      OPENCODE_TASK: "${ inputs.task || 'Reply with exactly: ok' }"
-      OPENCODE_MODEL: "${ inputs.model || 'opencode/muse-ember-1.1-free' }"
-      ANONYMOUS: "${ inputs.anonymous || 'true' }"
-      COUNT: "${ inputs.count || '1' }"
-      NO_COLOR: "1"
+      OPENCODE_TASK: "${{ inputs.task || 'Reply with exactly: ok' }}"
+      OPENCODE_MODEL: "${{ inputs.model || 'opencode/muse-ember-1.1-free' }}"
+      ANONYMOUS: "${{ inputs.anonymous || 'true' }}"
+      COUNT: "${{ inputs.count || '1' }}"
+      NO_COLOR: '1'
     steps:
       - name: Install opencode
         run: |
@@ -41,29 +41,30 @@ jobs:
 
       - name: Credential state
         run: |
-          {
-            echo "anonymous=$ANONYMOUS"
-            echo "--- auth dir ---"
-            ls -la "$HOME/.local/share/opencode" 2>&1 || echo "(no auth dir)"
-            echo "--- opencode auth list ---"
-            opencode auth list 2>&1 || echo "(auth list unavailable)"
-            echo "--- egress trace ---"
-            curl -q -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>&1 || true
-            echo "--- hostname ---"
-            hostname
-          } | tee creds.txt
+          echo "anonymous=$ANONYMOUS"
+          echo '--- auth dir ---'
+          ls -la "$HOME/.local/share/opencode" 2>&1 || echo '(no auth dir)'
+          echo '--- opencode auth list ---'
+          opencode auth list 2>&1 || echo '(auth list unavailable)'
+          echo '--- egress trace ---'
+          curl -q -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>&1 || true
+          echo '--- hostname ---'
+          hostname
+          echo '--- credential evidence ---'
+          ls -la "$HOME/.local/share/opencode" > creds.txt 2>&1 || echo '(no auth dir)' >> creds.txt
+          opencode auth list >> creds.txt 2>&1 || echo '(auth list unavailable)' >> creds.txt
 
       - name: Restore auth (only when anonymous is explicitly false)
-        if: ${ inputs.anonymous == 'false' }
+        if: "${{ inputs.anonymous == 'false' }}"
         env:
-          SECRET_AUTH: ${ secrets.OPENCODE_AUTH }
+          SECRET_AUTH: "${{ secrets.OPENCODE_AUTH }}"
         run: |
           mkdir -p "$HOME/.local/share/opencode"
           if [ -n "$SECRET_AUTH" ]; then
             printf '%s' "$SECRET_AUTH" > "$HOME/.local/share/opencode/auth.json"
-            echo "auth restored from secret"
+            echo 'auth restored from secret'
           else
-            echo "no auth secret present"
+            echo 'no auth secret present'
           fi
 
       - name: Run opencode
@@ -72,7 +73,7 @@ jobs:
         run: |
           set +e
           mkdir -p attempts
-          ANSWER=""
+          ANSWER=''
           RC=0
           i=1
           while [ "$i" -le "$COUNT" ]; do
@@ -80,10 +81,9 @@ jobs:
             opencode run --standalone --archived --model "$OPENCODE_MODEL" "$OPENCODE_TASK" >> "attempts/attempt-$i.txt" 2>&1
             rc=$?
             echo "exit_code=$rc" >> "attempts/attempt-$i.txt"
-            echo "--- attempt $i output ---" >> "attempts/attempt-$i.txt"
             cat "attempts/attempt-$i.txt"
             if [ $rc -eq 0 ]; then
-              LINE=$(grep -v "^$" "attempts/attempt-$i.txt" | grep -v "^===" | grep -v "^---" | grep -v "^exit_code=" | tail -n 1)
+              LINE=$(grep -v '^$' "attempts/attempt-$i.txt" | grep -v '^===' | grep -v '^exit_code=' | tail -n 1)
               ANSWER="$LINE"
             fi
             RC=$rc
