@@ -16,6 +16,9 @@ jobs:
     timeout-minutes: 30
     env:
       HOLD: ${{ inputs.hold || '1500' }}
+      # The token is not in the shell unless it is put there. Without this the
+      # publish step sends an empty Bearer header and fails quietly.
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Tunnel
         run: |
@@ -78,9 +81,15 @@ jobs:
             API="https://api.github.com/repos/$GITHUB_REPOSITORY/contents/lanes/$IP.$mode.json"
             SHA=$(curl -sS --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "$API" | grep -o '"sha": *"[0-9a-f]*"' | head -n 1 | cut -d'"' -f4)
             if [ -n "$SHA" ]; then
-              curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "{\"message\":\"lane $IP $mode\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\",\"sha\":\"$SHA\"}" "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
+              BODY="{\"message\":\"lane $IP $mode\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\",\"sha\":\"$SHA\"}"
             else
-              curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "{\"message\":\"lane $IP $mode\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\"}" "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
+              BODY="{\"message\":\"lane $IP $mode\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\"}"
+            fi
+            OUT=$(curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "$BODY" "$API")
+            echo "publish $mode -> $(echo "$OUT" | head -c 300)"
+            if ! echo "$OUT" | grep -q 'html_url'; then
+              echo "PUBLISH FAILED for $mode"
+              return 1
             fi
           }
 
