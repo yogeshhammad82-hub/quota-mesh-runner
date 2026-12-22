@@ -77,16 +77,25 @@ jobs:
           NOW=$(date +%s000)
           printf '{"url":"%s","ip":"%s","run":%s,"used":0,"cell":40,"at":%s}\n' "$URL" "$IP" "$RUNID" "$NOW" > lane.json
           cat lane.json
-          git config user.name 'quota-mesh'
-          git config user.email 'quota-mesh@local'
-          git fetch origin main --depth=1 2>/dev/null || true
-          git checkout -B main origin/main 2>/dev/null || git checkout -B main
-          git reset --hard origin/main 2>/dev/null || true
-          mkdir -p lanes
-          cp lane.json "lanes/$IP.json"
-          git add "lanes/$IP.json"
-          git commit -m "lane $IP" || true
-          git push origin main || true
+          # Publish the lane through the Contents API: a git push from a
+          # shallow clone is not a fast-forward and gets rejected, so the
+          # file is written with the API instead.
+          LANE_B64=$(base64 -w0 lane.json)
+          API="https://api.github.com/repos/$GITHUB_REPOSITORY/contents/lanes/$IP.json"
+          SHA=$(curl -sS --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "$API" | grep -o '"sha": *"[0-9a-f]*"' | head -n 1 | cut -d'"' -f4)
+          if [ -n "$SHA" ]; then
+            curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' \
+              -d "{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\",\"sha\":\"$SHA\"}" \
+              "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
+          else
+            curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' \
+              -d "{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\"}" \
+              "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
+          fi
           echo "--- holding the tunnel for $HOLD seconds ---"
           sleep "$HOLD"
 
