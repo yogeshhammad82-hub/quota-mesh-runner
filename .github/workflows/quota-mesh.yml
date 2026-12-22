@@ -13,11 +13,11 @@ on:
         description: Hard job timeout in minutes
         default: "20"
       anonymous:
-        description: Run without restoring any auth
-        default: "false"
-  push:
-    branches: [main]
-    paths: [".github/workflows/quota-mesh.yml"]
+        description: "true" (default) runs with NO credentials; "false" restores the auth secret
+        default: "true"
+      count:
+        description: How many sequential prompts to send (probes the size of one identity cell)
+        default: "1"
 
 permissions:
   contents: read
@@ -25,32 +25,45 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ fromJSON(inputs.timeout_min || '20') }}
+    timeout-minutes: ${ fromJSON(inputs.timeout_min || '20') }
     env:
-      OPENCODE_TASK: "${{ inputs.task || 'Reply with exactly: ok' }}"
-      OPENCODE_MODEL: ${{ inputs.model || 'opencode/muse-ember-1.1-free' }}
-      OPENCODE_AUTH: ${{ inputs.anonymous == 'true' && '' || secrets.OPENCODE_AUTH }}
+      OPENCODE_TASK: "${ inputs.task || 'Reply with exactly: ok' }"
+      OPENCODE_MODEL: "${ inputs.model || 'opencode/muse-ember-1.1-free' }"
+      ANONYMOUS: "${ inputs.anonymous || 'true' }"
+      COUNT: "${ inputs.count || '1' }"
       NO_COLOR: "1"
     steps:
-      - name: Egress identity
-        run: |
-          echo "--- direct trace ---"
-          curl -q -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|loc|warp)=' || true
-
       - name: Install opencode
         run: |
           curl -fsSL https://opencode.ai/install | bash
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Restore auth (only when the secret exists)
+      - name: Credential state
+        run: |
+          {
+            echo "anonymous=$ANONYMOUS"
+            echo "--- auth dir ---"
+            ls -la "$HOME/.local/share/opencode" 2>&1 || echo "(no auth dir)"
+            echo "--- opencode auth list ---"
+            opencode auth list 2>&1 || echo "(auth list unavailable)"
+            echo "--- egress trace ---"
+            curl -q -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>&1 || true
+            echo "--- hostname ---"
+            hostname
+          } | tee creds.txt
+
+      - name: Restore auth (only when anonymous is explicitly false)
+        if: ${ inputs.anonymous == 'false' }
+        env:
+          SECRET_AUTH: ${ secrets.OPENCODE_AUTH }
         run: |
           mkdir -p "$HOME/.local/share/opencode"
-          if [ -n "$OPENCODE_AUTH" ]; then
-            printf '%s' "$OPENCODE_AUTH" > "$HOME/.local/share/opencode/auth.json"
+          if [ -n "$SECRET_AUTH" ]; then
+            printf '%s' "$SECRET_AUTH" > "$HOME/.local/share/opencode/auth.json"
             echo "auth restored from secret"
           else
-            echo "no auth secret - running anonymous"
+            echo "no auth secret present"
           fi
 
       - name: Run opencode
@@ -58,16 +71,36 @@ jobs:
         continue-on-error: true
         run: |
           set +e
-          opencode run --standalone --archived --model "$OPENCODE_MODEL" "$OPENCODE_TASK" > run.txt 2>&1
-          rc=$?
-          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
-          cat run.txt
-          exit $rc
+          mkdir -p attempts
+          ANSWER=""
+          RC=0
+          i=1
+          while [ "$i" -le "$COUNT" ]; do
+            echo "=== attempt $i of $COUNT ===" > "attempts/attempt-$i.txt"
+            opencode run --standalone --archived --model "$OPENCODE_MODEL" "$OPENCODE_TASK" >> "attempts/attempt-$i.txt" 2>&1
+            rc=$?
+            echo "exit_code=$rc" >> "attempts/attempt-$i.txt"
+            echo "--- attempt $i output ---" >> "attempts/attempt-$i.txt"
+            cat "attempts/attempt-$i.txt"
+            if [ $rc -eq 0 ]; then
+              LINE=$(grep -v "^$" "attempts/attempt-$i.txt" | grep -v "^===" | grep -v "^---" | grep -v "^exit_code=" | tail -n 1)
+              ANSWER="$LINE"
+            fi
+            RC=$rc
+            i=$((i+1))
+          done
+          echo "$ANSWER" > run.txt
+          echo "final_answer=$ANSWER"
+          echo "final_exit_code=$RC"
+          exit 0
 
       - name: Upload result
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: quota-mesh-result
-          path: run.txt
+          path: |
+            run.txt
+            attempts/
+            creds.txt
           retention-days: 3
