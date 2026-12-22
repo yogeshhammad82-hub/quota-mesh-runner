@@ -27,12 +27,16 @@ jobs:
           curl -q -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace > trace.txt
           IP=$(grep -E '^ip=' trace.txt | cut -d= -f2)
           echo "runner ip=$IP"
+
           cat > proxy.ts <<'EOF'
           const UPSTREAM = 'https://opencode.ai'
           Bun.serve({
             port: 8080,
             async fetch(req) {
               const url = new URL(req.url)
+              if (url.pathname === '/__ping') {
+                return new Response('pong')
+              }
               const headers = new Headers(req.headers)
               headers.delete('host')
               headers.delete('content-length')
@@ -48,6 +52,7 @@ jobs:
                 const out = new Headers(res.headers)
                 out.delete('content-length')
                 out.delete('content-encoding')
+                out.delete('transfer-encoding')
                 return new Response(res.body, { status: res.status, headers: out })
               } catch (error) {
                 return new Response('proxy error: ' + String(error), { status: 502 })
@@ -57,44 +62,65 @@ jobs:
           EOF
           bun proxy.ts > proxy.log 2>&1 &
           sleep 6
-          ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > tunnel.log 2>&1 &
+          echo "local proxy: $(curl -s -m 5 http://127.0.0.1:8080/__ping)"
+
+          # The hostname Cloudflare hands out can carry an extra label
+          # (xxx.z1.trycloudflare.com), so the pattern has to allow dots.
           URL=''
-          for i in $(seq 1 40); do
-            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -n 1)
+          MODE=''
+          for proto in http2 quic; do
+            echo "--- trying cloudflared with --protocol $proto ---"
+            ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol $proto > "tunnel-$proto.log" 2>&1 &
+            for i in $(seq 1 30); do
+              URL=$(grep -ohE 'https://[a-z0-9.-]+\.trycloudflare\.com' "tunnel-$proto.log" | head -n 1)
+              if [ -n "$URL" ]; then MODE="cloudflared-$proto"; break; fi
+              sleep 2
+            done
             if [ -n "$URL" ]; then break; fi
-            sleep 3
+            pkill -f cloudflared 2>/dev/null
+            sleep 2
           done
-          echo "URL=$URL"
-          tail -n 20 tunnel.log
+          echo "URL=$URL mode=$MODE"
+          tail -n 8 tunnel-http2.log 2>/dev/null
+          tail -n 8 tunnel-quic.log 2>/dev/null
           if [ -z "$URL" ]; then
-            echo 'no tunnel url - the runner cannot publish a lane'
+            echo 'no tunnel url from cloudflared'
             exit 1
           fi
+
+          # A published URL is not a working tunnel: the edge needs a moment to
+          # route it. The lane is only published once it really carries traffic.
+          OK=0
+          for i in $(seq 1 20); do
+            PONG=$(curl -s -m 12 "$URL/__ping")
+            if [ "$PONG" = "pong" ]; then OK=1; break; fi
+            echo "waiting for the tunnel ($PONG)"
+            sleep 3
+          done
+          if [ "$OK" != "1" ]; then
+            echo "the tunnel $URL does not carry traffic"
+            exit 1
+          fi
+          echo "tunnel verified"
+
           printf '%s' "$URL" > tunnel-url.txt
           grep -E '^ip=' trace.txt > tunnel-ip.txt
           cat tunnel-ip.txt
           RUNID=${{ github.run_id }}
           NOW=$(date +%s000)
-          printf '{"url":"%s","ip":"%s","run":%s,"used":0,"cell":40,"at":%s}\n' "$URL" "$IP" "$RUNID" "$NOW" > lane.json
+          printf '{"url":"%s","ip":"%s","run":%s,"used":0,"cell":40,"at":%s,"mode":"%s"}\n' "$URL" "$IP" "$RUNID" "$NOW" "$MODE" > lane.json
           cat lane.json
+
           # Publish the lane through the Contents API: a git push from a
           # shallow clone is not a fast-forward and gets rejected, so the
           # file is written with the API instead.
           LANE_B64=$(base64 -w0 lane.json)
           API="https://api.github.com/repos/$GITHUB_REPOSITORY/contents/lanes/$IP.json"
-          SHA=$(curl -sS --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" \
-            -H 'Accept: application/vnd.github+json' \
-            "$API" | grep -o '"sha": *"[0-9a-f]*"' | head -n 1 | cut -d'"' -f4)
+          SHA=$(curl -sS --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "$API" | grep -o '"sha": *"[0-9a-f]*"' | head -n 1 | cut -d'"' -f4)
           if [ -n "$SHA" ]; then
-            curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" \
-              -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' \
-              -d "{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\",\"sha\":\"$SHA\"}" \
-              "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
+            curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\",\"sha\":\"$SHA\"}" "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
           else
-            curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" \
-              -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' \
-              -d "{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\"}" \
-              "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
+            curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\"}" "$API" | grep -o '"html_url": *"[^"]*"' | head -n 1
           fi
           echo "--- holding the tunnel for $HOLD seconds ---"
           sleep "$HOLD"
@@ -107,5 +133,7 @@ jobs:
           path: |
             tunnel-url.txt
             tunnel-ip.txt
-            tunnel.log
+            lane.json
+            tunnel-http2.log
+            tunnel-quic.log
           retention-days: 1
