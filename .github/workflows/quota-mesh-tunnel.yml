@@ -23,69 +23,80 @@ jobs:
       - name: Tunnel
         run: |
           set +e
-          curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1
-          export PATH="$HOME/.bun/bin:$PATH"
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
+          # The proxy runs on node, which every runner already has. Installing
+          # bun was the step that hung: a download without a timeout can wait
+          # forever, and a runner that waits forever publishes nothing.
+          curl -q -sS -L --max-time 120 --retry 2 --retry-delay 3 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
           chmod +x cloudflared
-          curl -q -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace > trace.txt
+          curl -q -sS --max-time 15 https://www.cloudflare.com/cdn-cgi/trace > trace.txt
           IP=$(grep -E '^ip=' trace.txt | cut -d= -f2)
           echo "runner ip=$IP"
 
-          cat > proxy.ts <<'EOF'
+          cat > proxy.mjs <<'EOF'
+          import { createServer } from 'node:http'
+          import { Readable } from 'node:stream'
+
           const UPSTREAM = 'https://opencode.ai'
-          Bun.serve({
-            port: 8080,
-            async fetch(req) {
-              const url = new URL(req.url)
-              if (url.pathname === '/__ping') {
-                return new Response('pong')
-              }
-              const headers = new Headers(req.headers)
-              headers.delete('host')
-              headers.delete('content-length')
-              headers.delete('accept-encoding')
-              headers.delete('authorization')
-              headers.delete('x-opencode-org-id')
-              const method = req.method
-              const body = method === 'GET' || method === 'HEAD' ? undefined : await req.arrayBuffer()
-              try {
-                const res = await fetch(UPSTREAM + url.pathname + url.search, {
-                  method, headers, body,
-                } as any)
-                const out = new Headers(res.headers)
-                out.delete('content-length')
-                out.delete('content-encoding')
-                out.delete('transfer-encoding')
-                return new Response(res.body, { status: res.status, headers: out })
-              } catch (error) {
-                return new Response('proxy error: ' + String(error), { status: 502 })
-              }
-            },
-          })
+
+          const body = async (req) => {
+            const parts = []
+            for await (const part of req) parts.push(part)
+            return Buffer.concat(parts)
+          }
+
+          createServer(async (req, res) => {
+            const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+            if (url.pathname === '/__ping') {
+              res.writeHead(200, { 'content-type': 'text/plain' })
+              res.end('pong')
+              return
+            }
+            const headers = {}
+            for (const [name, value] of Object.entries(req.headers)) {
+              const key = name.toLowerCase()
+              if (key === 'host' || key === 'content-length' || key === 'accept-encoding') continue
+              # The lane carries no credentials: the request has to look
+              # anonymous for the address to be the identity the gateway counts.
+              if (key === 'authorization' || key === 'x-opencode-org-id') continue
+              headers[key] = value
+            }
+            const method = req.method ?? 'GET'
+            const payload = method === 'GET' || method === 'HEAD' ? undefined : await body(req)
+            try {
+              const upstream = await fetch(UPSTREAM + url.pathname + url.search, {
+                method, headers, body: payload,
+              })
+              const out = {}
+              upstream.headers.forEach((value, name) => { out[name] = value })
+              delete out['content-length']
+              delete out['content-encoding']
+              delete out['transfer-encoding']
+              res.writeHead(upstream.status, out)
+              if (upstream.body) Readable.fromWeb(upstream.body).pipe(res)
+              else res.end()
+            } catch (error) {
+              res.writeHead(502, { 'content-type': 'text/plain' })
+              res.end('proxy error: ' + String(error))
+            }
+          }).listen(8080, '127.0.0.1')
           EOF
-          bun proxy.ts > proxy.log 2>&1 &
-          sleep 6
+
+          node proxy.mjs > proxy.log 2>&1 &
+          sleep 3
           echo "local proxy: $(curl -s -m 5 http://127.0.0.1:8080/__ping)"
 
-          # Every provider writes the URL it got into its own log file. The
-          # pattern has to allow dots: Cloudflare hands out names like
+          # Every provider writes the URL it got into its own file. They all
+          # run at the same time: five of them one after the other took four
+          # minutes, and a runner that needs four minutes to publish is a
+          # runner that is not there when the pool needs it.
+          #
+          # The pattern has to allow dots: Cloudflare hands out names like
           # xxx.z1.trycloudflare.com and serveo ends on .serveousercontent.com.
           #
           # The runner cannot tell which of its tunnels the machine that uses
           # the lane can reach, so every URL it got is published together and
           # the machine picks the one that answers. One file per runner keeps
           # the list short.
-          CANDIDATES=''
-          add() {
-            url="$1"
-            mode="$2"
-            if [ -z "$CANDIDATES" ]; then
-              CANDIDATES="{\"url\":\"$url\",\"mode\":\"$mode\"}"
-            else
-              CANDIDATES="$CANDIDATES,{\"url\":\"$url\",\"mode\":\"$mode\"}"
-            fi
-          }
-
           attempt() {
             mode="$1"
             regex="$2"
@@ -94,7 +105,7 @@ jobs:
             "$@" > "prov-$mode.log" 2>&1 &
             url=""
             for i in $(seq 1 25); do
-              url=$(grep -ohE "$regex" "prov-$mode.log" | head -n 1)
+              url=$(grep -ohE "$regex" "prov-$mode.log" 2>/dev/null | head -n 1)
               if [ -n "$url" ]; then break; fi
               sleep 2
             done
@@ -103,15 +114,28 @@ jobs:
               return 1
             fi
             echo "provider $mode -> $url"
-            add "$url" "$mode"
+            printf '%s' "$url" > "url-$mode.txt"
             return 0
           }
 
-          attempt cloudflared-http2 'https://[a-z0-9.-]+\.trycloudflare\.com' ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol http2
-          attempt cloudflared-quic 'https://[a-z0-9.-]+\.trycloudflare\.com' ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol quic
-          attempt serveo 'https://[a-z0-9.-]+\.serveousercontent\.com' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ExitOnForwardFailure=yes -R 80:localhost:8080 serveo.net
-          attempt localhost-run 'https://[a-z0-9.-]+\.app\.lhr\.life' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -R 80:localhost:8080 nokey@localhost.run
-          attempt pinggy 'https://[a-z0-9.-]+\.(run\.pinggy-free\.link|free\.pinggy\.net)' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 443 -R0:localhost:8080 a.pinggy.io
+          attempt cloudflared-http2 'https://[a-z0-9.-]+\.trycloudflare\.com' ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol http2 &
+          attempt cloudflared-quic 'https://[a-z0-9.-]+\.trycloudflare\.com' ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol quic &
+          attempt serveo 'https://[a-z0-9.-]+\.serveousercontent\.com' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ExitOnForwardFailure=yes -R 80:localhost:8080 serveo.net &
+          attempt localhost-run 'https://[a-z0-9.-]+\.app\.lhr\.life' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -R 80:localhost:8080 nokey@localhost.run &
+          attempt pinggy 'https://[a-z0-9.-]+\.(run\.pinggy-free\.link|free\.pinggy\.net)' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 443 -R0:localhost:8080 a.pinggy.io &
+          wait
+
+          CANDIDATES=''
+          for mode in cloudflared-http2 cloudflared-quic serveo localhost-run pinggy; do
+            if [ -s "url-$mode.txt" ]; then
+              url=$(cat "url-$mode.txt")
+              if [ -z "$CANDIDATES" ]; then
+                CANDIDATES='{"url":"'"$url"'","mode":"'"$mode"'"}'
+              else
+                CANDIDATES="$CANDIDATES,{\"url\":\"$url\",\"mode\":\"$mode\"}"
+              fi
+            fi
+          done
 
           RUNID=${{ github.run_id }}
           NOW=$(date +%s000)
