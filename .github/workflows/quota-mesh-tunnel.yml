@@ -55,8 +55,8 @@ jobs:
             for (const [name, value] of Object.entries(req.headers)) {
               const key = name.toLowerCase()
               if (key === 'host' || key === 'content-length' || key === 'accept-encoding') continue
-              # The lane carries no credentials: the request has to look
-              # anonymous for the address to be the identity the gateway counts.
+              // The lane carries no credentials: the request has to look
+              // anonymous for the address to be the identity the gateway counts.
               if (key === 'authorization' || key === 'x-opencode-org-id') continue
               headers[key] = value
             }
@@ -127,7 +127,7 @@ jobs:
             for mode in $MODES; do
               if [ -s "url-$mode.txt" ]; then ready=$((ready+1)); fi
             done
-            if [ $ready -ge 3 ]; then break; fi
+            if [ $ready -ge 5 ]; then break; fi
             sleep 2
           done
           for mode in $MODES; do
