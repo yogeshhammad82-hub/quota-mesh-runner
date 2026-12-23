@@ -83,51 +83,60 @@ jobs:
 
           node proxy.mjs > proxy.log 2>&1 &
           sleep 3
-          echo "local proxy: $(curl -s -m 5 http://127.0.0.1:8080/__ping)"
+          PROXY=$(curl -s -m 5 http://127.0.0.1:8080/__ping)
+          echo "local proxy: $PROXY"
 
-          # Every provider writes the URL it got into its own file. They all
-          # run at the same time: five of them one after the other took four
-          # minutes, and a runner that needs four minutes to publish is a
-          # runner that is not there when the pool needs it.
+          # Every provider writes the URL it got into its own log file, and
+          # every provider is a direct child of this shell: a provider that is
+          # started inside a function that runs in the background is killed
+          # with that shell, and the tunnel dies minutes later.
+          #
+          # They all start at the same time. Five of them one after the other
+          # took four minutes, and a runner that needs four minutes to
+          # publish is a runner that is not there when the pool needs it.
           #
           # The pattern has to allow dots: Cloudflare hands out names like
           # xxx.z1.trycloudflare.com and serveo ends on .serveousercontent.com.
-          #
-          # The runner cannot tell which of its tunnels the machine that uses
-          # the lane can reach, so every URL it got is published together and
-          # the machine picks the one that answers. One file per runner keeps
-          # the list short.
-          attempt() {
-            mode="$1"
-            regex="$2"
-            shift 2
-            echo "--- provider $mode ---"
-            "$@" > "prov-$mode.log" 2>&1 &
-            url=""
-            for i in $(seq 1 25); do
-              url=$(grep -ohE "$regex" "prov-$mode.log" 2>/dev/null | head -n 1)
-              if [ -n "$url" ]; then break; fi
-              sleep 2
-            done
-            if [ -z "$url" ]; then
-              echo "provider $mode gave no url"
-              return 1
-            fi
-            echo "provider $mode -> $url"
-            printf '%s' "$url" > "url-$mode.txt"
-            return 0
+          ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol http2 > prov-cloudflared-http2.log 2>&1 &
+          ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol quic > prov-cloudflared-quic.log 2>&1 &
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ExitOnForwardFailure=yes -R 80:localhost:8080 serveo.net > prov-serveo.log 2>&1 &
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -R 80:localhost:8080 nokey@localhost.run > prov-localhost-run.log 2>&1 &
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 443 -R0:localhost:8080 a.pinggy.io > prov-pinggy.log 2>&1 &
+
+          url_of() {
+            case "$1" in
+              cloudflared-http2|cloudflared-quic) grep -ohE 'https://[a-z0-9.-]+\.trycloudflare\.com' "prov-$1.log" 2>/dev/null | head -n 1 ;;
+              serveo) grep -ohE 'https://[a-z0-9.-]+\.serveousercontent\.com' "prov-$1.log" 2>/dev/null | head -n 1 ;;
+              localhost-run) grep -ohE 'https://[a-z0-9.-]+\.app\.lhr\.life' "prov-$1.log" 2>/dev/null | head -n 1 ;;
+              pinggy) grep -ohE 'https://[a-z0-9.-]+\.(run\.pinggy-free\.link|free\.pinggy\.net)' "prov-$1.log" 2>/dev/null | head -n 1 ;;
+            esac
           }
 
-          attempt cloudflared-http2 'https://[a-z0-9.-]+\.trycloudflare\.com' ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol http2 &
-          attempt cloudflared-quic 'https://[a-z0-9.-]+\.trycloudflare\.com' ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol quic &
-          attempt serveo 'https://[a-z0-9.-]+\.serveousercontent\.com' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ExitOnForwardFailure=yes -R 80:localhost:8080 serveo.net &
-          attempt localhost-run 'https://[a-z0-9.-]+\.app\.lhr\.life' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -R 80:localhost:8080 nokey@localhost.run &
-          attempt pinggy 'https://[a-z0-9.-]+\.(run\.pinggy-free\.link|free\.pinggy\.net)' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 443 -R0:localhost:8080 a.pinggy.io &
-          wait
+          MODES='cloudflared-http2 cloudflared-quic serveo localhost-run pinggy'
+          for i in $(seq 1 25); do
+            for mode in $MODES; do
+              if [ ! -s "url-$mode.txt" ]; then
+                found=$(url_of $mode)
+                if [ -n "$found" ]; then
+                  printf '%s' "$found" > "url-$mode.txt"
+                  echo "provider $mode -> $found"
+                fi
+              fi
+            done
+            ready=0
+            for mode in $MODES; do
+              if [ -s "url-$mode.txt" ]; then ready=$((ready+1)); fi
+            done
+            if [ $ready -ge 3 ]; then break; fi
+            sleep 2
+          done
+          for mode in $MODES; do
+            if [ ! -s "url-$mode.txt" ]; then echo "provider $mode gave no url"; fi
+          done
 
           CANDIDATES=''
           SEP=''
-          for mode in cloudflared-http2 cloudflared-quic serveo localhost-run pinggy; do
+          for mode in $MODES; do
             if [ -s "url-$mode.txt" ]; then
               url=$(cat "url-$mode.txt")
               CANDIDATES="$CANDIDATES$SEP{\"url\":\"$url\",\"mode\":\"$mode\"}"
@@ -137,7 +146,7 @@ jobs:
 
           RUNID=${{ github.run_id }}
           NOW=$(date +%s000)
-          printf '{"ip":"%s","at":%s,"run":%s,"urls":[%s]}\n' "$IP" "$NOW" "$RUNID" "$CANDIDATES" > lane.json
+          printf '{"ip":"%s","at":%s,"run":%s,"proxy":"%s","urls":[%s]}\n' "$IP" "$NOW" "$RUNID" "$PROXY" "$CANDIDATES" > lane.json
           cat lane.json
 
           # Publish the lane through the Contents API: a git push from a
