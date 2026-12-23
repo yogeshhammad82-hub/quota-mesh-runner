@@ -82,79 +82,46 @@ jobs:
             echo "warp exit=$LANEIP"
           fi
 
-          # The plain forwarder, used when WARP did not come up.
-          cat > proxy.mjs <<'PROXYEOF'
-          import { createServer } from 'node:http'
-          import { Readable } from 'node:stream'
+          # The key of this runner. The client seals the account with the
+          # public half, and only this runner can open it. The credentials
+          # never touch the disk of the runner and never travel through the
+          # tunnel in the clear.
+          cat > mk-key.mjs <<'KEYEOF'
+          import { generateKeyPairSync } from 'node:crypto'
+          import { writeFileSync } from 'node:fs'
 
-          const UPSTREAM = 'https://opencode.ai'
+          const { publicKey, privateKey } = generateKeyPairSync('rsa', {
+            modulusLength: 2048,
+            publicKeyEncoding: { type: 'spki', format: 'pem' },
+            privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+          })
+          writeFileSync('mesh-private.pem', privateKey, { mode: 0o600 })
+          writeFileSync('mesh-public.pem', publicKey)
+          console.log('runner key written')
+          KEYEOF
+          node mk-key.mjs
 
-          const body = async (req) => {
-            const parts = []
-            for await (const part of req) parts.push(part)
-            return Buffer.concat(parts)
-          }
-
-          createServer(async (req, res) => {
-            const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-            if (url.pathname === '/__ping') {
-              res.writeHead(200, { 'content-type': 'text/plain' })
-              res.end('pong')
-              return
-            }
-            const headers = {};
-            const keepAuth = process.env.KEEP_AUTH === '1';
-            for (const [name, value] of Object.entries(req.headers)) {
-              const key = name.toLowerCase()
-              if (key === 'host' || key === 'content-length' || key === 'accept-encoding') continue
-              // The tunnel adds the address of the client that opened it, and
-              // the gateway counts that address. The headers are dropped here,
-              // so the edge names this runner's own address instead.
-              if (key.startsWith('cf-') || key.startsWith('x-forwarded-') || key === 'x-real-ip' || key === 'forwarded') continue
-              // An anonymous lane carries no credentials: the request has to look
-              // anonymous for the address to be the identity the gateway counts.
-              // An accounted lane keeps them, so the cell the gateway counts is
-              // the pair of account and address, and that cell is this account's.
-              if (!keepAuth && (key === 'authorization' || key === 'x-opencode-org-id')) continue
-              headers[key] = value;
-            }
-            const method = req.method ?? 'GET'
-            const payload = method === 'GET' || method === 'HEAD' ? undefined : await body(req)
-            try {
-              const upstream = await fetch(UPSTREAM + url.pathname + url.search, {
-                method, headers, body: payload,
-              })
-              const out = {};
-              upstream.headers.forEach((value, name) => { out[name] = value });
-              delete out['content-length'];
-              delete out['content-encoding'];
-              delete out['transfer-encoding'];
-              res.writeHead(upstream.status, out);
-              if (upstream.body) Readable.fromWeb(upstream.body).pipe(res);
-              else res.end();
-            } catch (error) {
-              res.writeHead(502, { 'content-type': 'text/plain' });
-              res.end('proxy error: ' + String(error));
-            }
-          }).listen(8080, '127.0.0.1')
-          PROXYEOF
-
-          # The WARP forwarder: the request leaves with the WARP address of
-          # this runner. It is fetched from the repository, so the workflow
+          # The forwarder is fetched from the repository, so the workflow
           # itself stays readable and the forwarder can be fixed in place.
-          curl -q -sS -L --max-time 60 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/mesh/proxy-warp.mjs" -o proxy-warp.mjs
-          if [ "$USE_WARP" = "yes" ] && [ -s proxy-warp.mjs ]; then
-            echo "using the WARP egress"
-            # The forwarder drops the credentials of the request: a public
-            # tunnel has no business relaying an account.
-            WARP_PROXY_HOST=127.0.0.1 WARP_PROXY_PORT=40000 node proxy-warp.mjs > proxy.log 2>&1 &
+          # It carries the account of the request: it opens the sealed
+          # account and applies it to the request it makes to the gateway.
+          curl -q -sS -L --max-time 60 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/mesh/proxy-mesh.mjs" -o proxy-mesh.mjs
+          if [ -s proxy-mesh.mjs ]; then
+            if [ "$USE_WARP" = "yes" ]; then
+              echo "using the WARP egress"
+              EGRESS_MODE=warp WARP_PROXY_HOST=127.0.0.1 WARP_PROXY_PORT=40000 node proxy-mesh.mjs > proxy.log 2>&1 &
+            else
+              echo "using the runner's own address"
+              EGRESS_MODE=direct node proxy-mesh.mjs > proxy.log 2>&1 &
+            fi
           else
-            echo "using the runner's own address"
-            node proxy.mjs > proxy.log 2>&1 &
+            echo "the forwarder could not be fetched"
+            exit 1
           fi
           sleep 4
           PROXY=$(curl -s -m 5 http://127.0.0.1:8080/__ping)
           echo "local proxy: $PROXY"
+          cat proxy.log
 
           # Every provider writes the URL it got into its own log file, and
           # every provider is a direct child of this shell: a provider that is
@@ -170,8 +137,8 @@ jobs:
           ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol http2 > prov-cloudflared-http2.log 2>&1 &
           ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol quic > prov-cloudflared-quic.log 2>&1 &
           ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ExitOnForwardFailure=yes -R 80:localhost:8080 serveo.net > prov-serveo.log 2>&1 &
-          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -R 80:localhost:8080 nokey@localhost.run > prov-localhost-run.log 2>&1 &
-          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 443 -R0:localhost:8080 a.pinggy.io > prov-pinggy.log 2>&1 &
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ExitOnForwardFailure=yes -R 80:localhost:8080 nokey@localhost.run > prov-localhost-run.log 2>&1 &
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ExitOnForwardFailure=yes -p 443 -R0:localhost:8080 a.pinggy.io > prov-pinggy.log 2>&1 &
 
           url_of() {
             case "$1" in
@@ -206,7 +173,9 @@ jobs:
           done
 
           # The lane file is written by node, so the addresses and the URLs
-          # go in as they are, without a shell that has to escape them.
+          # go in as they are, without a shell that has to escape them. The
+          # public key of this runner goes in as well: it is the key the
+          # client seals the account with.
           cat > mk-lane.mjs <<'LANEEOF'
           import { readFileSync, writeFileSync } from 'node:fs'
           const urls = readFileSync('urls.txt', 'utf8')
@@ -216,6 +185,10 @@ jobs:
               const at = line.indexOf(' ')
               return { url: line.slice(at + 1).trim(), mode: line.slice(0, at).trim() }
             });
+          let key = '';
+          try {
+            key = Buffer.from(readFileSync('mesh-public.pem', 'utf8'), 'utf8').toString('base64');
+          } catch {}
           const lane = {
             ip: process.env.LANEIP,
             runnerIp: process.env.RUNNERIP,
@@ -223,6 +196,7 @@ jobs:
             at: Date.now(),
             run: process.env.RUNID,
             proxy: process.env.PROXY,
+            key: key,
             urls,
           };
           writeFileSync('lane.json', JSON.stringify(lane));
