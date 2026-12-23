@@ -126,14 +126,12 @@ jobs:
           wait
 
           CANDIDATES=''
+          SEP=''
           for mode in cloudflared-http2 cloudflared-quic serveo localhost-run pinggy; do
             if [ -s "url-$mode.txt" ]; then
               url=$(cat "url-$mode.txt")
-              if [ -z "$CANDIDATES" ]; then
-                CANDIDATES='{"url":"'"$url"'","mode":"'"$mode"'"}'
-              else
-                CANDIDATES="$CANDIDATES,{\"url\":\"$url\",\"mode\":\"$mode\"}"
-              fi
+              CANDIDATES="$CANDIDATES$SEP{\"url\":\"$url\",\"mode\":\"$mode\"}"
+              SEP=','
             fi
           done
 
