@@ -6,6 +6,9 @@ on:
       hold:
         description: Seconds to keep the tunnel open
         default: '1500'
+      warp:
+        description: Register a WARP device on this runner (one registration per run)
+        default: '1'
 
 permissions:
   contents: write
@@ -21,6 +24,10 @@ jobs:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: WARP address
+        # One WARP device per run means one registration per run. The switch is
+        # there so the registrations can be stopped without touching the
+        # workflow.
+        if: inputs.warp != '0'
         run: |
           set +e
           # Every runner registers a WARP device of its own, so every runner
@@ -138,10 +145,12 @@ jobs:
           curl -q -sS -L --max-time 60 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/mesh/proxy-warp.mjs" -o proxy-warp.mjs
           if [ "$USE_WARP" = "yes" ] && [ -s proxy-warp.mjs ]; then
             echo "using the WARP egress"
-            WARP_PROXY_HOST=127.0.0.1 WARP_PROXY_PORT=40000 KEEP_AUTH=1 node proxy-warp.mjs > proxy.log 2>&1 &
+            # The forwarder drops the credentials of the request: a public
+            # tunnel has no business relaying an account.
+            WARP_PROXY_HOST=127.0.0.1 WARP_PROXY_PORT=40000 node proxy-warp.mjs > proxy.log 2>&1 &
           else
             echo "using the runner's own address"
-            KEEP_AUTH=1 node proxy.mjs > proxy.log 2>&1 &
+            node proxy.mjs > proxy.log 2>&1 &
           fi
           sleep 4
           PROXY=$(curl -s -m 5 http://127.0.0.1:8080/__ping)
