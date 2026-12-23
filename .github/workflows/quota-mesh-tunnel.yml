@@ -105,7 +105,23 @@ jobs:
           # itself stays readable and the forwarder can be fixed in place.
           # It carries the account of the request: it opens the sealed
           # account and applies it to the request it makes to the gateway.
-          curl -q -sS -L --max-time 60 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/mesh/proxy-mesh.mjs" -o proxy-mesh.mjs
+          # The forwarder comes through the API, not through the raw host: a
+          # file that was published a moment ago is not in the cache of the
+          # raw host yet, and a runner that fetches the error page of a miss
+          # starts a node process that dies at once.
+          OK=no
+          for attempt in 1 2 3; do
+            curl -q -sS --max-time 60 -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/mesh/proxy-mesh.mjs?ref=$GITHUB_REF_NAME" -o proxy-mesh.json
+            if jq -r .content proxy-mesh.json 2>/dev/null | base64 -d > proxy-mesh.mjs 2>/dev/null; then
+              if node --check proxy-mesh.mjs >/dev/null 2>&1; then OK=yes; break; fi
+            fi
+            sleep 5
+          done
+          if [ "$OK" != "yes" ]; then
+            echo "the forwarder could not be fetched"
+            cat proxy-mesh.json | head -c 300
+            exit 1
+          fi
           if [ -s proxy-mesh.mjs ]; then
             if [ "$USE_WARP" = "yes" ]; then
               echo "using the WARP egress"
