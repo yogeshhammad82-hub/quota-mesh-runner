@@ -187,6 +187,11 @@ createServer(async (req, res) => {
   for (const [name, value] of Object.entries(req.headers)) {
     const key = name.toLowerCase()
     if (key === 'host' || key === 'content-length' || key === 'accept-encoding' || key === 'connection') continue
+    // The tunnel adds the address of the client that opened it. The gateway
+    // counts that address, so the request would be counted against the cell
+    // of the client instead of the cell of this runner. The headers are
+    // dropped here, and the edge then names this runner's own address.
+    if (key.startsWith('cf-') || key.startsWith('x-forwarded-') || key === 'x-real-ip' || key === 'forwarded') continue
     // An anonymous lane carries no credentials: the request has to look
     // anonymous for the address to be the identity the gateway counts. An
     // accounted lane keeps them, so the cell the gateway counts is the pair
