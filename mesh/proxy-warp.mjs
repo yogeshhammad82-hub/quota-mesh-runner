@@ -183,12 +183,15 @@ createServer(async (req, res) => {
     return
   }
   const headers = {}
+  const keepAuth = process.env.KEEP_AUTH === '1'
   for (const [name, value] of Object.entries(req.headers)) {
     const key = name.toLowerCase()
     if (key === 'host' || key === 'content-length' || key === 'accept-encoding' || key === 'connection') continue
-    // The lane carries no credentials: the request has to look anonymous
-    // for the address to be the identity the gateway counts.
-    if (key === 'authorization' || key === 'x-opencode-org-id') continue
+    // An anonymous lane carries no credentials: the request has to look
+    // anonymous for the address to be the identity the gateway counts. An
+    // accounted lane keeps them, so the cell the gateway counts is the pair
+    // of account and address, and that cell belongs to this account alone.
+    if (!keepAuth && (key === 'authorization' || key === 'x-opencode-org-id')) continue
     headers[key] = value
   }
   const method = req.method || 'GET'
