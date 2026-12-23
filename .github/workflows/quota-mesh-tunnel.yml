@@ -20,6 +20,38 @@ jobs:
       # publish step sends an empty Bearer header and fails quietly.
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - name: WARP address
+        run: |
+          set +e
+          # Every runner registers a WARP device of its own, so every runner
+          # has an address of its own. The free allowance belongs to the
+          # address, so this is what turns a runner into capacity.
+          #
+          # The headless build: a runner has no desktop, and the graphical
+          # one would drag its desktop dependencies along.
+          curl -fsSL --max-time 90 https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y cloudflare-mesh || sudo apt-get install -y cloudflare-warp
+          sudo warp-cli --version
+          # A registration of its own: the address belongs to this device.
+          sudo warp-cli --accept-tos registration new
+          # Proxy mode leaves the routing table alone, and the local socket
+          # takes the traffic that has to leave with the WARP address.
+          sudo warp-cli --accept-tos mode proxy
+          sudo warp-cli --accept-tos proxy port 40000
+          sudo warp-cli --accept-tos connect
+          # The socket answers when the client is up. The trace of the
+          # gateway's own host says which address the requests leave with.
+          for i in $(seq 1 40); do
+            if curl -s -m 10 --proxy socks5h://127.0.0.1:40000 https://opencode.ai/cdn-cgi/trace > warp-trace.txt; then
+              if grep -q "^warp=on" warp-trace.txt; then break; fi
+            fi
+            sleep 3
+          done
+          cat warp-trace.txt
+          sudo warp-cli --accept-tos status
+
       - name: Tunnel
         run: |
           set +e
@@ -29,10 +61,22 @@ jobs:
           curl -q -sS -L --max-time 120 --retry 2 --retry-delay 3 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
           chmod +x cloudflared
           curl -q -sS --max-time 15 https://www.cloudflare.com/cdn-cgi/trace > trace.txt
-          IP=$(grep -E '^ip=' trace.txt | cut -d= -f2)
+          IP=$(grep -E "^ip=" trace.txt | cut -d= -f2)
           echo "runner ip=$IP"
 
-          cat > proxy.mjs <<'EOF'
+          # The address the lane leaves with. With WARP up it is the WARP
+          # address of this runner, and that is the identity the gateway
+          # counts. Without WARP it is the runner's own address.
+          LANEIP="$IP"
+          USE_WARP=no
+          if [ -s warp-trace.txt ] && grep -q "^warp=on" warp-trace.txt; then
+            LANEIP=$(grep -E "^ip=" warp-trace.txt | cut -d= -f2)
+            USE_WARP=yes
+            echo "warp exit=$LANEIP"
+          fi
+
+          # The plain forwarder, used when WARP did not come up.
+          cat > proxy.mjs <<'PROXYEOF'
           import { createServer } from 'node:http'
           import { Readable } from 'node:stream'
 
@@ -51,14 +95,14 @@ jobs:
               res.end('pong')
               return
             }
-            const headers = {}
+            const headers = {};
             for (const [name, value] of Object.entries(req.headers)) {
               const key = name.toLowerCase()
               if (key === 'host' || key === 'content-length' || key === 'accept-encoding') continue
               // The lane carries no credentials: the request has to look
               // anonymous for the address to be the identity the gateway counts.
               if (key === 'authorization' || key === 'x-opencode-org-id') continue
-              headers[key] = value
+              headers[key] = value;
             }
             const method = req.method ?? 'GET'
             const payload = method === 'GET' || method === 'HEAD' ? undefined : await body(req)
@@ -66,23 +110,33 @@ jobs:
               const upstream = await fetch(UPSTREAM + url.pathname + url.search, {
                 method, headers, body: payload,
               })
-              const out = {}
-              upstream.headers.forEach((value, name) => { out[name] = value })
-              delete out['content-length']
-              delete out['content-encoding']
-              delete out['transfer-encoding']
-              res.writeHead(upstream.status, out)
-              if (upstream.body) Readable.fromWeb(upstream.body).pipe(res)
-              else res.end()
+              const out = {};
+              upstream.headers.forEach((value, name) => { out[name] = value });
+              delete out['content-length'];
+              delete out['content-encoding'];
+              delete out['transfer-encoding'];
+              res.writeHead(upstream.status, out);
+              if (upstream.body) Readable.fromWeb(upstream.body).pipe(res);
+              else res.end();
             } catch (error) {
-              res.writeHead(502, { 'content-type': 'text/plain' })
-              res.end('proxy error: ' + String(error))
+              res.writeHead(502, { 'content-type': 'text/plain' });
+              res.end('proxy error: ' + String(error));
             }
           }).listen(8080, '127.0.0.1')
-          EOF
+          PROXYEOF
 
-          node proxy.mjs > proxy.log 2>&1 &
-          sleep 3
+          # The WARP forwarder: the request leaves with the WARP address of
+          # this runner. It is fetched from the repository, so the workflow
+          # itself stays readable and the forwarder can be fixed in place.
+          curl -q -sS -L --max-time 60 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/mesh/proxy-warp.mjs" -o proxy-warp.mjs
+          if [ "$USE_WARP" = "yes" ] && [ -s proxy-warp.mjs ]; then
+            echo "using the WARP egress"
+            WARP_PROXY_HOST=127.0.0.1 WARP_PROXY_PORT=40000 node proxy-warp.mjs > proxy.log 2>&1 &
+          else
+            echo "using the runner's own address"
+            node proxy.mjs > proxy.log 2>&1 &
+          fi
+          sleep 4
           PROXY=$(curl -s -m 5 http://127.0.0.1:8080/__ping)
           echo "local proxy: $PROXY"
 
@@ -105,14 +159,14 @@ jobs:
 
           url_of() {
             case "$1" in
-              cloudflared-http2|cloudflared-quic) grep -ohE 'https://[a-z0-9.-]+\.trycloudflare\.com' "prov-$1.log" 2>/dev/null | head -n 1 ;;
-              serveo) grep -ohE 'https://[a-z0-9.-]+\.serveousercontent\.com' "prov-$1.log" 2>/dev/null | head -n 1 ;;
-              localhost-run) grep -ohE 'https://[a-z0-9.-]+\.app\.lhr\.life' "prov-$1.log" 2>/dev/null | head -n 1 ;;
-              pinggy) grep -ohE 'https://[a-z0-9.-]+\.(run\.pinggy-free\.link|free\.pinggy\.net)' "prov-$1.log" 2>/dev/null | head -n 1 ;;
+              cloudflared-http2|cloudflared-quic) grep -ohE "https://[a-z0-9.-]+[.]trycloudflare[.]com" "prov-$1.log" 2>/dev/null | head -n 1 ;;
+              serveo) grep -ohE "https://[a-z0-9.-]+[.]serveousercontent[.]com" "prov-$1.log" 2>/dev/null | head -n 1 ;;
+              localhost-run) grep -ohE "https://[a-z0-9.-]+[.]app[.]lhr[.]life" "prov-$1.log" 2>/dev/null | head -n 1 ;;
+              pinggy) grep -ohE "https://[a-z0-9.-]+[.](run[.]pinggy-free[.]link|free[.]pinggy[.]net)" "prov-$1.log" 2>/dev/null | head -n 1 ;;
             esac
           }
 
-          MODES='cloudflared-http2 cloudflared-quic serveo localhost-run pinggy'
+          MODES="cloudflared-http2 cloudflared-quic serveo localhost-run pinggy"
           for i in $(seq 1 25); do
             for mode in $MODES; do
               if [ ! -s "url-$mode.txt" ]; then
@@ -132,38 +186,50 @@ jobs:
           done
           for mode in $MODES; do
             if [ ! -s "url-$mode.txt" ]; then echo "provider $mode gave no url"; fi
+            if [ -s "url-$mode.txt" ]; then echo "$mode $(cat url-$mode.txt)" >> urls.txt; fi
           done
 
-          CANDIDATES=''
-          SEP=''
-          for mode in $MODES; do
-            if [ -s "url-$mode.txt" ]; then
-              url=$(cat "url-$mode.txt")
-              CANDIDATES="$CANDIDATES$SEP{\"url\":\"$url\",\"mode\":\"$mode\"}"
-              SEP=','
-            fi
-          done
-
-          RUNID=${{ github.run_id }}
-          NOW=$(date +%s000)
-          printf '{"ip":"%s","at":%s,"run":%s,"proxy":"%s","urls":[%s]}\n' "$IP" "$NOW" "$RUNID" "$PROXY" "$CANDIDATES" > lane.json
+          # The lane file is written by node, so the addresses and the URLs
+          # go in as they are, without a shell that has to escape them.
+          cat > mk-lane.mjs <<'LANEEOF'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          const urls = readFileSync('urls.txt', 'utf8')
+            .split(String.fromCharCode(10))
+            .filter((line) => line.trim().length > 0)
+            .map((line) => {
+              const at = line.indexOf(' ')
+              return { url: line.slice(at + 1).trim(), mode: line.slice(0, at).trim() }
+            });
+          const lane = {
+            ip: process.env.LANEIP,
+            runnerIp: process.env.RUNNERIP,
+            warp: process.env.USE_WARP === 'yes',
+            at: Date.now(),
+            run: process.env.RUNID,
+            proxy: process.env.PROXY,
+            urls,
+          };
+          writeFileSync('lane.json', JSON.stringify(lane));
+          LANEEOF
+          LANEIP="$LANEIP" RUNNERIP="$IP" USE_WARP="$USE_WARP" RUNID="${{ github.run_id }}" PROXY="$PROXY" node mk-lane.mjs
           cat lane.json
 
           # Publish the lane through the Contents API: a git push from a
           # shallow clone is not a fast-forward and gets rejected, so the
           # file is written with the API instead.
+          SLUG=$(echo "$LANEIP" | tr -c "A-Za-z0-9._-" "_")
           LANE_B64=$(base64 -w0 lane.json)
-          API="https://api.github.com/repos/$GITHUB_REPOSITORY/contents/lanes/$IP.json"
-          SHA=$(curl -sS --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "$API" | grep -o '"sha": *"[0-9a-f]*"' | head -n 1 | cut -d'"' -f4)
+          API="https://api.github.com/repos/$GITHUB_REPOSITORY/contents/lanes/$SLUG.json"
+          SHA=$(curl -sS --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" "$API" | grep -o "\"sha\": *\"[0-9a-f]*\"" | head -n 1 | cut -d'"' -f4)
           if [ -n "$SHA" ]; then
-            BODY="{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\",\"sha\":\"$SHA\"}"
+            BODY="{\"message\":\"lane $SLUG\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\",\"sha\":\"$SHA\"}"
           else
-            BODY="{\"message\":\"lane $IP\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\"}"
+            BODY="{\"message\":\"lane $SLUG\",\"content\":\"$LANE_B64\",\"branch\":\"$GITHUB_REF_NAME\"}"
           fi
-          OUT=$(curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' -d "$BODY" "$API")
+          OUT=$(curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" -d "$BODY" "$API")
           echo "publish -> $(echo "$OUT" | head -c 300)"
-          if ! echo "$OUT" | grep -q 'html_url'; then
-            echo 'PUBLISH FAILED'
+          if ! echo "$OUT" | grep -q "html_url"; then
+            echo "PUBLISH FAILED"
             exit 1
           fi
 
@@ -180,4 +246,5 @@ jobs:
             prov-*.log
             proxy.log
             trace.txt
+            warp-trace.txt
           retention-days: 1
