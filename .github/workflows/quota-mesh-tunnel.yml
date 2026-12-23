@@ -96,12 +96,15 @@ jobs:
               return
             }
             const headers = {};
+            const keepAuth = process.env.KEEP_AUTH === '1';
             for (const [name, value] of Object.entries(req.headers)) {
               const key = name.toLowerCase()
               if (key === 'host' || key === 'content-length' || key === 'accept-encoding') continue
-              // The lane carries no credentials: the request has to look
+              // An anonymous lane carries no credentials: the request has to look
               // anonymous for the address to be the identity the gateway counts.
-              if (key === 'authorization' || key === 'x-opencode-org-id') continue
+              // An accounted lane keeps them, so the cell the gateway counts is
+              // the pair of account and address, and that cell is this account's.
+              if (!keepAuth && (key === 'authorization' || key === 'x-opencode-org-id')) continue
               headers[key] = value;
             }
             const method = req.method ?? 'GET'
@@ -131,10 +134,10 @@ jobs:
           curl -q -sS -L --max-time 60 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/mesh/proxy-warp.mjs" -o proxy-warp.mjs
           if [ "$USE_WARP" = "yes" ] && [ -s proxy-warp.mjs ]; then
             echo "using the WARP egress"
-            WARP_PROXY_HOST=127.0.0.1 WARP_PROXY_PORT=40000 node proxy-warp.mjs > proxy.log 2>&1 &
+            WARP_PROXY_HOST=127.0.0.1 WARP_PROXY_PORT=40000 KEEP_AUTH=1 node proxy-warp.mjs > proxy.log 2>&1 &
           else
             echo "using the runner's own address"
-            node proxy.mjs > proxy.log 2>&1 &
+            KEEP_AUTH=1 node proxy.mjs > proxy.log 2>&1 &
           fi
           sleep 4
           PROXY=$(curl -s -m 5 http://127.0.0.1:8080/__ping)
